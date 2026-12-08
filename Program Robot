@@ -1,1 +1,402 @@
+/*
+  ESP32 Robot Remote : DHT21 + DS3231 + Micro SD + 2 Motor DC (L298N) + 2 Servo Capit
+*/
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WiFiManager.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <RTClib.h>
+#include <DHT.h>
+#include <ESP32Servo.h>
+#include <time.h>
 
+// ====== KONFIGURASI ======
+const char* AP_NAME = "esp32-aerowolf";
+const char* AP_PASS = "aerowolf123";
+
+// Firebase (server dosen): hanya kirim status hotspot saat suhu mencapai batas
+const char* FIREBASE_URL =
+  "https://garudaoperationiot-default-rtdb.asia-southeast1.firebasedatabase.app/missions/team05.json";
+const float HOTSPOT_TEMP = 45.0;                 // kirim ke Firebase jika suhu >= nilai ini
+const unsigned long FB_RETRY_MS = 500;          // jeda percobaan ulang jika belum terkirim
+
+// MQTT (data sensor ke dashboard + perintah dari dashboard)
+const char* MQTT_HOST = "broker.emqx.io";
+const uint16_t MQTT_PORT = 1883;
+const char* TOPIC_DATA   = "garuda/team05/aerowolf/data";
+const char* TOPIC_STATUS = "garuda/team05/aerowolf/status";
+const char* TOPIC_LOG    = "garuda/team05/aerowolf/log";
+const char* TOPIC_CTRL   = "garuda/team05/aerowolf/ctrl";
+const unsigned long INTERVAL_MS = 1000;         // periode baca DHT21 dan kirim data (SD dicatat tiap 2 detik)
+
+// ====== WAKTU NTP (WIB / UTC+7) ======
+const char* NTP_SERVER = "pool.ntp.org";
+const long GMT_OFFSET_SEC = 7L * 3600L;
+const int DAYLIGHT_OFFSET_SEC = 0;
+const unsigned long NTP_RESYNC_MS = 6UL * 60UL * 60UL * 1000UL;
+bool ntpSynced = false;
+unsigned long lastNtpSync = 0;
+
+#define ENA 32
+#define ENB 33
+#define IN1 26
+#define IN2 27
+#define IN3 14
+#define IN4 25
+
+#define SD_CS 5
+#define SPI_SCK 18
+#define SPI_MISO 19
+#define SPI_MOSI 23
+#define RTC_SDA 21
+#define RTC_SCL 22
+
+#define DHT_PIN 4
+#define DHT_TYPE DHT21
+
+// Pin Servo mengikuti kode acuan
+const int PIN_SERVO_CAPIT  = 16;
+const int PIN_SERVO_LENGAN = 17;
+
+const int ARM_MIN = 20,  ARM_MAX = 160;
+const int GRIP_MIN = 0,  GRIP_MAX = 180;        // 0 = buka, 180 = tutup
+const int SERVO_STEP = 3;
+const unsigned long DEADMAN_MS = 800;           // motor berhenti jika tidak ada perintah selama ini
+// =========================
+
+#define CH_M1 0
+#define CH_M2 1
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  #define PWM_ATTACH(pin, ch, f, r) ledcAttach(pin, f, r)
+  #define PWM_OUT(pin, ch, v)       ledcWrite(pin, v)
+#else
+  #define PWM_ATTACH(pin, ch, f, r) do { ledcSetup(ch, f, r); ledcAttachPin(pin, ch); } while (0)
+  #define PWM_OUT(pin, ch, v)       ledcWrite(ch, v)
+#endif
+
+WiFiManager wm;
+WiFiClientSecure sc;            // untuk HTTPS ke Firebase
+WiFiClient espClient;           // untuk MQTT
+PubSubClient mqtt(espClient);
+RTC_DS3231 rtc;
+DHT dht(DHT_PIN, DHT_TYPE);
+Servo servoLengan;
+Servo servoCapit;
+
+static char payload[600];
+bool rtcOk = false, dhtOk = false, sdOk = false, trip = false;
+bool hotspotPending = false, hotspotSent = false, moving = false;
+char curDrv = 'S';
+int curSpd = 60, speedMotor = 153, armAng = 30, gripAng = 30;
+float cutT = 80.0;
+unsigned long lastPublish = 0, lastSd = 0, lastMqttTry = 0, lastWifiTry = 0, lastSdTry = 0;
+unsigned long lastDrvCmd = 0, lastCommand = 0, lastFbTry = 0, lastPortalTry = 0;
+char curFile[24] = "-";
+unsigned long curKB = 0;
+
+void logmsg(const char* fmt, ...) {
+  char b[120]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof(b), fmt, a); va_end(a);
+  Serial.println(b);
+  if (mqtt.connected()) mqtt.publish(TOPIC_LOG, b);
+}
+
+// ---------- FIREBASE: KIRIM STATUS HOTSPOT ----------
+bool kirimHotspot() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  HTTPClient http;
+  http.setTimeout(5000);
+  if (!http.begin(sc, FIREBASE_URL)) { Serial.println("Firebase: gagal memulai koneksi"); return false; }
+  http.addHeader("Content-Type", "application/json");
+  int code = http.PATCH("{\"hotspot\":true}");
+  http.end();
+  Serial.printf("Firebase HTTP: %d\n", code);
+  return code >= 200 && code < 300;
+}
+
+// ---------- MOTOR ----------
+void setMotor(int leftA, int leftB, int rightA, int rightB) {
+  digitalWrite(IN1, leftA);
+  digitalWrite(IN2, leftB);
+  digitalWrite(IN3, rightA);
+  digitalWrite(IN4, rightB);
+  PWM_OUT(ENA, CH_M1, speedMotor);
+  PWM_OUT(ENB, CH_M2, speedMotor);
+
+  lastCommand = millis();
+  lastDrvCmd = lastCommand;
+  moving = true;
+}
+
+void maju() {
+  setMotor(LOW, HIGH, HIGH, LOW);
+}
+
+void mundur() {
+  setMotor(HIGH, LOW, LOW, HIGH);
+}
+
+void kiri() {
+  setMotor(LOW, HIGH, LOW, HIGH);
+}
+
+void kanan() {
+  setMotor(HIGH, LOW, HIGH, LOW);
+}
+
+void berhenti() {
+  digitalWrite(IN1, LOW);
+  digitalWrite(IN2, LOW);
+  digitalWrite(IN3, LOW);
+  digitalWrite(IN4, LOW);
+  PWM_OUT(ENA, CH_M1, 0);
+  PWM_OUT(ENB, CH_M2, 0);
+  moving = false;
+}
+
+void drive(char c, int spd) {
+  curSpd = constrain(spd, 0, 100);
+  speedMotor = map(curSpd, 0, 100, 0, 255);
+  switch (c) {
+    case 'F': maju();     curDrv = 'F'; break;
+    case 'B': mundur();   curDrv = 'B'; break;
+    case 'L': kiri();     curDrv = 'L'; break;
+    case 'R': kanan();    curDrv = 'R'; break;
+    default:  berhenti(); curDrv = 'S'; break;
+  }
+}
+
+// ---------- SERVO ----------
+void tulisServoLengan(int sudut) {
+  int sudutLenganTerbalik = 180 - sudut;
+  servoLengan.write(sudutLenganTerbalik);
+}
+
+void tulisServoCapit(int sudut) {
+  // 0 = buka penuh, 180 = tutup penuh
+  servoCapit.write(constrain(sudut, GRIP_MIN, GRIP_MAX));
+}
+
+// ---------- PARSER PERINTAH ----------
+bool getNum(const char* s, const char* key, float& out) {
+  char pat[16]; snprintf(pat, sizeof(pat), "\"%s\"", key);
+  const char* p = strstr(s, pat); if (!p) return false;
+  p = strchr(p, ':'); if (!p) return false;
+  out = atof(p + 1); return true;
+}
+bool getChar(const char* s, const char* key, char& out) {
+  char pat[16]; snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+  const char* p = strstr(s, pat); if (!p) return false;
+  out = p[strlen(pat)]; return true;
+}
+
+void onMessage(char* topic, byte* pl, unsigned int len) {
+  char b[160]; if (len > 159) len = 159; memcpy(b, pl, len); b[len] = 0;
+  float v; char c;
+  if (getNum(b, "cut", v)) cutT = constrain(v, 30.0f, 300.0f);
+  if (getNum(b, "spd", v)) {
+    curSpd = constrain((int)v, 0, 100);
+    speedMotor = map(curSpd, 0, 100, 0, 255);
+  }
+  if (getChar(b, "drv", c)) {
+    lastDrvCmd = millis();
+    if (c != 'S' && trip) { if (curDrv != 'S') drive('S', 0); }
+    else {
+      char old = curDrv; drive(c, curSpd);
+      if (old != curDrv) logmsg("Drive %c spd=%d%%", curDrv, curSpd);
+    }
+  }
+  if (getNum(b, "arm", v) && v != 0) {
+    armAng = constrain(armAng + (v > 0 ? SERVO_STEP : -SERVO_STEP), ARM_MIN, ARM_MAX);
+    tulisServoLengan(armAng);
+  }
+  if (getNum(b, "grip", v) && v != 0) {
+    gripAng = constrain(gripAng + (v > 0 ? SERVO_STEP : -SERVO_STEP), GRIP_MIN, GRIP_MAX);
+    tulisServoCapit(gripAng);
+  }
+  if (getNum(b, "home", v) && v > 0) {
+    armAng = 30;
+    gripAng = 30;
+    tulisServoLengan(armAng);
+    tulisServoCapit(gripAng);
+  }
+}
+
+// ---------- SD ----------
+void logSD(const DateTime& n, float rt, float tempC, float hum) {
+  if (!sdOk) {
+    if (lastSdTry != 0 && millis() - lastSdTry < 10000) return;
+    lastSdTry = millis(); sdOk = SD.begin(SD_CS);
+    logmsg(sdOk ? "SD card terdeteksi" : "SD card tidak terdeteksi");
+    if (!sdOk) return;
+  }
+  char fn[24]; snprintf(fn, sizeof(fn), "/%04d%02d%02d.csv", n.year(), n.month(), n.day());
+  bool isNew = !SD.exists(fn);
+  File f = SD.open(fn, FILE_APPEND);
+  if (!f) { sdOk = false; return; }
+  if (isNew) f.println("waktu,suhu_rtc,suhu_dht21,kelembapan_dht21,drive,speed,arm,grip,trip");
+  f.printf("%04d-%02d-%02d %02d:%02d:%02d,%.2f,%.2f,%.2f,%c,%d,%d,%d,%d\n",
+           n.year(), n.month(), n.day(), n.hour(), n.minute(), n.second(),
+           rt, tempC, hum, curDrv, curSpd, armAng, gripAng, trip);
+  curKB = f.size() / 1024;
+  f.close();
+  strncpy(curFile, fn, sizeof(curFile));
+}
+
+// ---------- WIFI MANAGER (AP selalu menyala, non-blocking) ----------
+void startPortal() {
+  wm.setConfigPortalBlocking(false);
+  wm.setConfigPortalTimeout(0);
+  wm.startConfigPortal(AP_NAME, AP_PASS);
+  lastPortalTry = millis();
+  Serial.printf("AP %s aktif: sambungkan HP ke AP ini (buka 192.168.4.1) untuk ganti hotspot\n", AP_NAME);
+}
+
+void keepPortal() {
+  if (!wm.getConfigPortalActive() && millis() - lastPortalTry > 5000) startPortal();
+}
+
+void tryWiFi() {
+  if (WiFi.status() == WL_CONNECTED || WiFi.softAPgetStationNum() > 0 || millis() - lastWifiTry < 10000) return;
+  lastWifiTry = millis(); WiFi.reconnect();
+}
+
+// ---------- MQTT ----------
+void tryMQTT() {
+  if (mqtt.connected() || WiFi.status() != WL_CONNECTED || millis() - lastMqttTry < 5000) return;
+  lastMqttTry = millis();
+  String cid = "esp32-rc-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  if (mqtt.connect(cid.c_str(), nullptr, nullptr, TOPIC_STATUS, 0, true, "offline")) {
+    mqtt.publish(TOPIC_STATUS, "online", true);
+    mqtt.subscribe(TOPIC_CTRL);
+    logmsg("ESP32 online, IP %s", WiFi.localIP().toString().c_str());
+  }
+}
+
+// ---------- WAKTU NTP ----------
+bool syncNTP() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  lastNtpSync = millis();
+  configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+  struct tm t;
+  if (!getLocalTime(&t, 10000)) { Serial.println("NTP gagal mendapatkan waktu"); return false; }
+  if (rtcOk) rtc.adjust(DateTime(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec));
+  ntpSynced = true;
+  lastNtpSync = millis();
+  Serial.printf("NTP tersinkron: %04d-%02d-%02d %02d:%02d:%02d WIB\n",
+    t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+  return true;
+}
+
+DateTime getCurrentDateTime() {
+  struct tm t;
+  if (ntpSynced && getLocalTime(&t, 0))
+    return DateTime(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+  if (rtcOk) return rtc.now();
+  return DateTime(2000, 1, 1, 0, 0, 0);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Inisialisasi Servo (Timer 2 & 3, 50Hz, 500-2400us)
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+  servoLengan.setPeriodHertz(50);
+  servoCapit.setPeriodHertz(50);
+  servoLengan.attach(PIN_SERVO_LENGAN, 500, 2400);
+  servoCapit.attach(PIN_SERVO_CAPIT, 500, 2400);
+  tulisServoLengan(armAng);
+  tulisServoCapit(gripAng);
+
+  int pins[] = {IN1, IN2, IN3, IN4};
+  for (int p : pins) pinMode(p, OUTPUT);
+  PWM_ATTACH(ENA, CH_M1, 1000, 8);
+  PWM_ATTACH(ENB, CH_M2, 1000, 8);
+  drive('S', curSpd);
+
+  Wire.begin(RTC_SDA, RTC_SCL); Wire.setClock(100000);
+  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SD_CS);
+  dht.begin();
+  rtcOk = rtc.begin();
+  float initTemp = dht.readTemperature();
+  float initHum  = dht.readHumidity();
+  dhtOk = !isnan(initTemp) || !isnan(initHum);
+  sdOk = SD.begin(SD_CS);
+  Serial.printf("RTC=%d DHT21=%d SD=%d\n", rtcOk, dhtOk, sdOk);
+
+  WiFi.mode(WIFI_STA);
+  wm.setConnectTimeout(15);
+  wm.setConfigPortalTimeout(120);
+  Serial.printf("Menyambung WiFi... jika gagal, sambungkan HP ke AP \"%s\" (pass %s)\n", AP_NAME, AP_PASS);
+  wm.autoConnect(AP_NAME, AP_PASS);
+  startPortal();                         // AP tetap menyala walau sudah tersambung ke hotspot
+
+  sc.setInsecure();                      // HTTPS ke Firebase tanpa verifikasi sertifikat
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("Terhubung ke %s, IP %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+    syncNTP();
+  } else Serial.println("WiFi belum terhubung, SD tetap mencatat. Mencoba lagi...");
+
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setCallback(onMessage);
+  mqtt.setBufferSize(1024);
+}
+
+void loop() {
+  wm.process();
+  keepPortal();
+  tryWiFi(); tryMQTT(); mqtt.loop();
+  bool online = WiFi.status() == WL_CONNECTED;
+
+  // Kirim status hotspot ke Firebase; jika belum terkirim, terus dicoba sampai berhasil
+  if (hotspotPending && !hotspotSent && online && millis() - lastFbTry >= FB_RETRY_MS) {
+    lastFbTry = millis();
+    if (kirimHotspot()) { hotspotSent = true; hotspotPending = false; logmsg("Hotspot terkirim ke Firebase"); }
+    else Serial.println("Firebase belum terkirim, mencoba lagi...");
+  }
+
+  // Sinkronisasi NTP berkala
+  if (online && ((!ntpSynced && millis() - lastNtpSync >= 30000UL) ||
+                 (ntpSynced && millis() - lastNtpSync >= NTP_RESYNC_MS))) syncNTP();
+
+  // Deadman: motor berhenti jika perintah tidak lagi diterima
+  if (curDrv != 'S' && millis() - lastDrvCmd > DEADMAN_MS) { drive('S', 0); logmsg("Deadman: motor dihentikan"); }
+
+  if (millis() - lastPublish < INTERVAL_MS) return;
+  lastPublish = millis();
+
+  float tempC = dht.readTemperature();
+  float hum   = dht.readHumidity();
+  bool dhtRead = !isnan(tempC) && !isnan(hum);
+  if (dhtRead) dhtOk = true;
+  else { tempC = 0; hum = 0; }
+
+  // Suhu mencapai 45 C -> tandai untuk dikirim ke Firebase
+  if (dhtRead && tempC >= HOTSPOT_TEMP && !hotspotSent && !hotspotPending) {
+    hotspotPending = true; lastFbTry = 0;
+    logmsg("Suhu %.1f C >= %.0f C: kirim hotspot ke Firebase", tempC, HOTSPOT_TEMP);
+  }
+  // Interlock suhu
+  if (dhtRead) {
+    if (tempC > cutT) { if (!trip) { trip = true; drive('S', 0); logmsg("TRIP: suhu %.1f C > batas %.0f C", tempC, cutT); } }
+    else if (tempC < cutT - 5) trip = false;
+  }
+
+  DateTime now = getCurrentDateTime();
+  float rt = rtcOk ? rtc.getTemperature() : 0;
+  if (millis() - lastSd >= 2000) { lastSd = millis(); logSD(now, rt, tempC, hum); }
+
+  if (!mqtt.connected()) return;
+  snprintf(payload, sizeof(payload),
+    "{\"epoch\":%lu,\"rtc_ok\":%d,\"rtc_temp\":%.2f,"
+    "\"dht\":%d,\"temp\":%.1f,\"hum\":%.1f,"
+    "\"drv\":\"%c\",\"spd\":%d,\"arm\":%d,\"grip\":%d,\"trip\":%d,"
+    "\"sd_ok\":%d,\"sd_kb\":%lu}",
+    (unsigned long)(now.unixtime() - GMT_OFFSET_SEC), rtcOk, rt, dhtRead, tempC, hum,
+    curDrv, curSpd, armAng, gripAng, trip, sdOk, curKB);
+  mqtt.publish(TOPIC_DATA, payload);
+}
