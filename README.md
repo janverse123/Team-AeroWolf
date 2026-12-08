@@ -20,7 +20,7 @@ A remote robot control system, sensor telemetry, and live video streaming based 
 - Temperature Protection (Thermal Trip) & MicroSD Data Logging: Activates the trip status and stops the motor when the temperature exceeds the cut-off limit (default 80.0 °C, automatically resets below the cut-off limit minus 5 °C), while simultaneously logging telemetry data to a daily CSV file (YYYYMMDD.csv) to a MicroSD card every 2000 ms with NTP and DS3231 RTC timestamps.
 - Non-Blocking Network Configuration & Separate FPV: The Wi-Fi configuration portal (esp32-aerowolf) remains active in non-blocking mode so that hotspot settings can be changed at any time without interfering with sensor readings, while the ESP32-CAM video stream runs separately on the local AP network to maintain low latency.
 
-## 🛠️ Hardware Components
+## ⚒️ Hardware Components
 
 - Microcontroller: ESP32 DevKit & ESP32-CAM (AI-Thinker OV2640)
 - Actuators: L298N Motor Driver (IN1=26, IN2=27, ENA=32, IN3=14, IN4=25, ENB=33), 2x DC Geared Motors, 2x Servos (Arm on GPIO 17 & Gripper on GPIO 16)
