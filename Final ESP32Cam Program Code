@@ -2,8 +2,8 @@
 #include "esp_http_server.h"
 #include <WiFi.h>
 
-const char* ssid = "CAM-AERO";
-const char* password = "aeroespcam";
+const char* ssid = "ESP32-Cam AeroWolf";
+const char* password = "espcamsupra";
 
 // Pemetaan pin kamera AI-Thinker
 #define PWDN_GPIO_NUM     32
