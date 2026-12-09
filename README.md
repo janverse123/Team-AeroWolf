@@ -25,3 +25,25 @@ A remote robot control system, sensor telemetry, and live video streaming based 
 - Microcontroller: ESP32 DevKit & ESP32-CAM (AI-Thinker OV2640)
 - Actuators: L298N Motor Driver (IN1=26, IN2=27, ENA=32, IN3=14, IN4=25, ENB=33), 2x DC Geared Motors, 2x Servos (Arm on GPIO 17 & Gripper on GPIO 16)
 - Sensors & Modules: DHT21 (GPIO 4), DS3231 RTC (SDA=21, SCL=22), MicroSD Module (CS=5, SCK=18, MISO=19, MOSI=23), Camera Flash LED (GPIO 4)
+
+---
+
+## 🚀 How to Run the System
+
+1. **Upload Firmware to Microcontrollers:**
+   - Open `Robot Program` in Arduino IDE / PlatformIO, install the required libraries (`WiFiManager`, `PubSubClient`, `ArduinoJson`, `ESP32Servo`, `DHT`, `RTClib`, and `SD`), and flash it to the **ESP32 DevKit**.
+   - Open `Esp Cam Program`, select the **AI Thinker ESP32-CAM** board, and flash it to the **ESP32-CAM** module.
+
+2. **Power Up & Configure Robot Wi-Fi (`WiFiManager`):**
+   - Power on the robot and insert a formatted FAT32 MicroSD card into the MicroSD module.
+   - Using a smartphone or laptop, connect to the ESP32 Access Point (`SSID: esp32-aerowolf`, `Password: aerowolf123`).
+   - Open `http://192.168.4.1` in a browser, select **Configure WiFi**, and enter the active internet hotspot credentials so the ESP32 can connect to the EMQX MQTT broker, NTP server, and Firebase.
+
+3. **Launch the Web Control Dashboard (`Index.html`):**
+   - Ensure your control device (laptop or smartphone) is connected to the internet.
+   - Open `Index.html` in any modern web browser and verify that the connection status indicator displays **ONLINE** (`garuda/team05/aerowolf`).
+   - Use the directional buttons (`F/B/L/R/S`) with hold-to-move control, adjust PWM motor speed, operate the arm and gripper servos, set the thermal cut-off threshold, and monitor live telemetry and system logs.
+
+4. **Connect to the FPV Camera Feed (`AeroWolf Cam`):**
+   - On a dedicated viewing device (or secondary browser window), connect to the ESP32-CAM local Wi-Fi Access Point (`SSID: CAM-AERO`, `Password: aeroespcam`).
+   - Open `http://192.168.4.1` in a web browser to view the live MJPEG stream (port 81) and adjust flashlight, 180° orientation flip, full-screen view, or video resolution (`CIF`, `VGA`, `HD`).
